@@ -1,32 +1,33 @@
 SRC := src
 OBJ := obj
-BIN := bin
-EXECUTABLE:= filesys
+EXECUTABLE := filesys
 
 SRCS := $(wildcard $(SRC)/*.c)
 OBJS := $(patsubst $(SRC)/%.c,$(OBJ)/%.o,$(SRCS))
+DEPS := $(OBJS:.o=.d)
 INCS := -Iinclude/
-DIRS := $(OBJ)/ $(BIN)/
-EXEC := $(BIN)/$(EXECUTABLE)
 
 CC := gcc
-CFLAGS := -g -Wall -std=c99 $(INCS)
+CFLAGS := -g -Wall -Wextra -std=c99 $(INCS) -MMD -MP
 LDFLAGS :=
 
-all: $(EXEC)
+all: $(EXECUTABLE)
 
-$(EXEC): $(OBJS)
-	$(CC) $(CFLAGS) $(OBJS) -o $(EXEC)
+$(EXECUTABLE): $(OBJS)
+	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS)
 
-$(OBJ)/%.o: $(SRC)/%.c
+$(OBJ)/%.o: $(SRC)/%.c | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-run: $(EXEC)
-	$(EXEC)
+$(OBJ):
+	mkdir -p $(OBJ)
+
+run: $(EXECUTABLE)
+	./$(EXECUTABLE) $(IMG)
 
 clean:
-	rm $(OBJ)/*.o $(EXEC)
+	rm -rf $(OBJ) $(EXECUTABLE)
 
-$(shell mkdir -p $(DIRS))
+-include $(DEPS)
 
 .PHONY: run clean all
