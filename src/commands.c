@@ -159,7 +159,8 @@ static bool free_cluster_chain(fat32_fs *fs, uint32_t cluster){
 		return true;
 	//validate chain
 	while (true){
-		if (!fat32_valid_cluster(fs,current)||hops++ >= fs->total_clusters || !fat32_read_fat_entry(fs, current, &next))
+		if (!fat32_valid_cluster(fs, current) || hops++ >= fs->total_clusters ||
+		    !fat32_read_fat_entry(fs, current, &next))
 		{
 			printf("error: corrupt cluster chain\n");
 			return false;
@@ -664,7 +665,8 @@ void cmd_lsof(fat32_fs *fs, const tokenlist *tokens) {
 		if (!open_table[i].in_use)
 			continue;
 		if (!any) {
-			printf("%-5s %-14s %-5s %-10s %s\n", "INDEX", "NAME", "MODE", "OFFSET", "PATH");
+			printf("%-5s %-14s %-5s %-10s %s\n",
+			       "INDEX", "NAME", "MODE", "OFFSET", "PATH");
 			any = true;
 		}
 		printf("%-5d %-14s %-5s %-10u %s\n", i, open_table[i].name,
@@ -901,7 +903,9 @@ void cmd_rmdir(fat32_fs *fs, const tokenlist *tokens){
 	len=strlen(path);
 
 	for (int i=0;i<MAX_OPEN_FILES;i++){
-		if(open_table[i].in_use && strncmp(open_table[i].path,path,len)==0 && open_table[i].path[len]=='/'){
+		if (open_table[i].in_use &&
+		    strncmp(open_table[i].path, path, len) == 0 &&
+		    open_table[i].path[len] == '/') {
 			printf("error:directory contains open files\n");
 			goto out;
 		}
