@@ -66,7 +66,7 @@ filesys/
 ```bash
 make
 ```
-This builds the `filesys` executable in the project root, with object files in `obj/`.
+This builds the `bin/filesys` executable in the project root, with object files in `obj/`.
 
 ### Execution
 ```bash
