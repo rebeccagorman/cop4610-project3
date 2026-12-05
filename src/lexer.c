@@ -59,11 +59,41 @@ tokenlist *get_tokens(char *input) {
 	char *buf = (char *)malloc(strlen(input) + 1);
 	strcpy(buf, input);
 	tokenlist *tokens = new_tokenlist();
-	char *tok = strtok(buf, " \t");
-	while (tok != NULL)
+	char *tok = buf;
+	char *start;
+
+	while (*tok != '\0')
 	{
-		add_token(tokens, tok);
-		tok = strtok(NULL, " \t");
+		// Skip spaces and tabs
+		while (*tok == ' ' || *tok == '\t')
+			tok++;
+
+		if (*tok == '\0')
+			break;
+
+		start = tok;
+
+		// Keep quoted strings together
+		if (*tok == '"') {
+			tok++;
+
+			while (*tok != '\0' && *tok != '"')
+				tok++;
+
+			if (*tok == '"')
+				tok++;
+		}
+		else {
+			while (*tok != '\0' && *tok != ' ' && *tok != '\t')
+				tok++;
+		}
+
+		if (*tok != '\0') {
+			*tok = '\0';
+			tok++;
+		}
+
+		add_token(tokens, start);
 	}
 	free(buf);
 	return tokens;

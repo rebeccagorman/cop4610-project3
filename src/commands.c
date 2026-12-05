@@ -148,7 +148,48 @@ static bool write_fat_all(fat32_fs *fs, uint32_t cluster, uint32_t value) {
 	}
 	return true;
 }
+//free clusters belonging to a file
+static bool free_cluster_chain(fat32_fs *fs, uint32_t cluster){
+	uint32_t next;
+	uint32_t hops = 0;
+	uint32_t current = cluster;
 
+	//empty files no alloc clusters
+	if (cluster==0)
+		return true;
+	//validate chain
+	while (true){
+		if (!fat32_valid_cluster(fs,current)||hops++ >= fs->total_clusters || !fat32_read_fat_entry(fs, current, &next))
+		{
+			printf("error: corrupt cluster chain\n");
+			return false;
+		}
+		if (fat32_is_eoc(next))
+			break;
+		current = next;
+	}
+	//release cluster
+	while (true){
+		if(!fat32_read_fat_entry(fs,cluster,&next))
+			return false;
+		if(!write_fat_all(fs,cluster,0))
+			return false;
+		if(fat32_is_eoc(next))
+			return true;
+		cluster = next;
+	}
+}
+static uint32_t find_free_cluster(fat32_fs *fs){
+	uint32_t value;
+
+	for(uint32_t c=2;c<fs->total_clusters+2;c++){
+		if(!fat32_read_fat_entry(fs,c,&value))
+			return 0;
+		if(value==0)
+			return c;
+	}
+	return 0;
+}
 static uint64_t alloc_dir_slot(fat32_fs *fs) {
 	uint32_t c = fs->cwd_cluster, last = c, hops = 0;
 
@@ -783,14 +824,472 @@ out:
 	fat32_free_dirlist(&list);
 }
 
+void cmd_rm(fat32_fs *fs, const tokenlist *tokens){
+	fat32_dirlist list;
+	const fat32_dirent *e;
+	char disp[FAT32_DISPLAY_NAME_MAX];
+	char path[OPEN_PATH_MAX];
+	uint8_t deleted = 0xE5;
 
+	//check arg count
+	if(tokens->size !=2){
+		printf("error: usage: rm[FILENAME]\n");
+		return;
+	}
+	if(!fat32_read_dir(fs, fs->cwd_cluster,&list))
+		return;
+	e = fat32_find_entry(&list, tokens->items[1]);
+	if (e==NULL){
+		printf("error: '%s' does not exist\n", tokens->items[1]);
+		goto out;
+	}
+	if (fat32_is_dir(e)){
+		printf("error: '%s' is a directory\n", tokens->items[1]);
+		goto out;
+	}
+	fat32_format_name(e,disp);
+	build_path(fs,disp,path,sizeof(path));
+	if(find_open(path)>=0){
+		printf("error: '%s' is opened\n", tokens->items[1]);
+		goto out;
+	}
+	if(!free_cluster_chain(fs,e->first_cluster)){
+		printf("error: failed to free clusters\n");
+		goto out;
+	}
+	if(fseek(fs->img,(long)e->entry_offset, SEEK_SET)!= 0 || fwrite(&deleted,1,1,fs->img)!=1){
+		printf("error:failed to delete directory entry\n");
+		goto out;
+	}
+	fflush(fs->img);
+
+	out:
+		fat32_free_dirlist(&list);
+}
+void cmd_rmdir(fat32_fs *fs, const tokenlist *tokens){
+	fat32_dirlist list;
+	fat32_dirlist children;
+	const fat32_dirent *e;
+	char disp[FAT32_DISPLAY_NAME_MAX];
+	char path[OPEN_PATH_MAX];
+	uint8_t deleted =0xE5;
+	size_t len;
+
+	//check arg count
+	if(tokens->size !=2){
+		printf("error: suage: rmdir [DIRNAME]\n");
+		return;
+	}
+
+	if(strcmp(tokens->items[1], ".")==0 || strcmp(tokens->items[1],"..")==0){
+		printf("error: cannot remove . or ..\n");
+		return;
+	}
+	if(!fat32_read_dir(fs,fs->cwd_cluster,&list))
+		return;
+	e=fat32_find_entry(&list,tokens->items[1]);
+	if (e==NULL){
+		printf("error: '%s' does not exist\n", tokens->items[1]);
+		goto out;
+	}
+	if (!fat32_is_dir(e)){
+		printf("error: '%s' is not a directory\n", tokens->items[1]);
+		goto out;
+	}
+	fat32_format_name(e,disp);
+	build_path(fs,disp,path,sizeof(path));
+	len=strlen(path);
+
+	for (int i=0;i<MAX_OPEN_FILES;i++){
+		if(open_table[i].in_use && strncmp(open_table[i].path,path,len)==0 && open_table[i].path[len]=='/'){
+			printf("error:directory contains open files\n");
+			goto out;
+		}
+	}
+	if(!fat32_read_dir(fs,e->first_cluster,&children))
+	{
+		goto out;
+	}
+	for(size_t i=0;i<children.count;i++)
+	{
+		fat32_format_name(&children.entries[i],disp);
+		if(strcmp(disp,".")!=0 && strcmp(disp,"..")!=0){
+			printf("error:directory is not empty\n");
+			fat32_free_dirlist(&children);
+			goto out;
+		}
+	}
+	fat32_free_dirlist(&children);
+
+	if(!free_cluster_chain(fs,e->first_cluster)){
+		printf("error: failed to free clusters\n");
+		goto out;
+	}
+	if(fseek(fs->img,(long)e->entry_offset, SEEK_SET)!= 0 || fwrite(&deleted,1,1,fs->img)!=1){
+		printf("error:failed to delete directory entry\n");
+		goto out;
+	}
+	fflush(fs->img);
+
+	out:
+		fat32_free_dirlist(&list);
+
+}
+void cmd_mv(fat32_fs *fs, const tokenlist *tokens) {
+    fat32_dirlist list;
+    fat32_dirlist children;
+    const fat32_dirent *src;
+    const fat32_dirent *dest;
+    char disp[FAT32_DISPLAY_NAME_MAX];
+    char path[OPEN_PATH_MAX];
+    uint8_t name[11];
+    uint8_t raw[32];
+    uint8_t deleted = 0xE5;
+    uint32_t saved_cluster;
+    uint64_t slot;
+    size_t len;
+
+    if (tokens->size != 3) {
+        printf("Error: usage: mv [SOURCE] [DESTINATION]\n");
+        return;
+    }
+
+    if (strcmp(tokens->items[1], ".") == 0 || strcmp(tokens->items[1], "..") == 0 || 
+		strcmp(tokens->items[2], ".") == 0 || strcmp(tokens->items[2], "..") == 0) {
+        printf("Error: cannot move . or ..\n");
+        return;
+    }
+
+    if (!fat32_read_dir(fs, fs->cwd_cluster, &list))
+        return;
+
+    src = fat32_find_entry(&list, tokens->items[1]);
+    dest = fat32_find_entry(&list, tokens->items[2]);
+
+    if (src == NULL) {
+        printf("Error: source does not exist\n");
+        goto out;
+    }
+
+    fat32_format_name(src, disp);
+    build_path(fs, disp, path, sizeof(path));
+    len = strlen(path);
+
+    for (int i = 0; i < MAX_OPEN_FILES; i++) {
+        if (!open_table[i].in_use)
+            continue;
+
+        if (strcmp(open_table[i].path, path) == 0 || (fat32_is_dir(src) 
+			&& strncmp(open_table[i].path, path, len) == 0 && open_table[i].path[len] == '/')) {
+            printf("Error: source contains or is an open file\n");
+            goto out;
+        }
+    }
+
+    memcpy(raw, src->raw, sizeof(raw));
+
+    if (dest == NULL) {
+        if (!make_short_name(tokens->items[2], name)) {
+            printf("Error: invalid destination name\n");
+            goto out;
+        }
+
+        memcpy(raw, name, 11);
+
+        if (fseek(fs->img, (long)src->entry_offset, SEEK_SET) != 0 ||
+            fwrite(raw, 1, sizeof(raw), fs->img) != sizeof(raw)) {
+            printf("Error: failed to rename entry\n");
+            goto out;
+        }
+
+        fflush(fs->img);
+        goto out;
+    }
+
+    if (!fat32_is_dir(dest)) {
+        printf("Error: destination is a file\n");
+        goto out;
+    }
+
+    if (src->entry_offset == dest->entry_offset) {
+        printf("Error: cannot move directory into itself\n");
+        goto out;
+    }
+
+    if (!fat32_read_dir(fs, dest->first_cluster, &children))
+        goto out;
+
+    if (fat32_find_entry(&children, disp) != NULL) {
+        printf("Error: entry already exists in destination\n");
+        fat32_free_dirlist(&children);
+        goto out;
+    }
+
+    fat32_free_dirlist(&children);
+
+    saved_cluster = fs->cwd_cluster;
+    fs->cwd_cluster = dest->first_cluster;
+    slot = alloc_dir_slot(fs);
+    fs->cwd_cluster = saved_cluster;
+
+    if (slot == 0)
+        goto out;
+
+    if (fseek(fs->img, (long)slot, SEEK_SET) != 0 ||
+        fwrite(raw, 1, sizeof(raw), fs->img) != sizeof(raw)) {
+        printf("Error: failed to move entry\n");
+        goto out;
+    }
+
+    if (fat32_is_dir(src)) {
+        uint64_t parent_offset =
+            fat32_cluster_offset(fs, src->first_cluster) + 32;
+
+        DirEntry parent;
+
+        if (!fat32_read_bytes(fs, parent_offset,
+                              &parent, sizeof(parent))) {
+            printf("Error: failed to read parent entry\n");
+            goto out;
+        }
+
+        parent.fst_clus_hi = (uint16_t)(dest->first_cluster >> 16);
+        parent.fst_clus_lo = (uint16_t)(dest->first_cluster & 0xFFFF);
+
+        if (fseek(fs->img, (long)parent_offset, SEEK_SET) != 0 ||
+            fwrite(&parent, 1, sizeof(parent), fs->img)
+                != sizeof(parent)) {
+            printf("Error: failed to update parent entry\n");
+            goto out;
+        }
+    }
+
+    if (fseek(fs->img, (long)src->entry_offset, SEEK_SET) != 0 ||
+        fwrite(&deleted, 1, 1, fs->img) != 1) {
+        printf("Error: failed to remove original entry\n");
+        goto out;
+    }
+
+    fflush(fs->img);
+
+out:
+    fat32_free_dirlist(&list);
+}
+void cmd_write(fat32_fs *fs, const tokenlist *tokens) {
+    fat32_dirlist list;
+    const fat32_dirent *e;
+    char disp[FAT32_DISPLAY_NAME_MAX];
+    char path[OPEN_PATH_MAX];
+    const char *str;
+    size_t len;
+    int idx;
+    open_file *f;
+    uint32_t clus, next, last, first;
+    uint32_t remaining, in_off, skip;
+    uint32_t end, new_size;
+    uint32_t needed, allocated, extra, available;
+    uint32_t value;
+
+    if (tokens->size != 3) {
+        printf("Error: usage: write [FILENAME] [STRING]\n");
+        return;
+    }
+
+    str = tokens->items[2];
+    len = strlen(str);
+
+    if (len < 2 || str[0] != '"' || str[len - 1] != '"') {
+        printf("Error: string must be enclosed in quotes\n");
+        return;
+    }
+
+    str++;
+    len -= 2;
+
+    if (!fat32_read_dir(fs, fs->cwd_cluster, &list))
+        return;
+
+    e = fat32_find_entry(&list, tokens->items[1]);
+
+    if (e == NULL) {
+        printf("Error: file does not exist\n");
+        goto out;
+    }
+
+    if (fat32_is_dir(e)) {
+        printf("Error: entry is a directory\n");
+        goto out;
+    }
+
+    fat32_format_name(e, disp);
+    build_path(fs, disp, path, sizeof(path));
+    idx = find_open(path);
+
+    if (idx < 0) {
+        printf("Error: file is not opened\n");
+        goto out;
+    }
+
+    f = &open_table[idx];
+
+    if (!(f->mode & MODE_W)) {
+        printf("Error: file is not opened for writing\n");
+        goto out;
+    }
+
+    if (len == 0)
+        goto out;
+
+    if (len > UINT32_MAX - f->offset) {
+        printf("Error: file size is too large\n");
+        goto out;
+    }
+
+    end = f->offset + (uint32_t)len;
+    new_size = end > f->size ? end : f->size;
+
+    needed = (new_size - 1) / fs->cluster_size + 1;
+
+    first = f->first_cluster;
+    clus = first;
+    last = 0;
+    allocated = 0;
+
+    while (clus != 0) {
+        if (!fat32_valid_cluster(fs, clus) ||
+            allocated >= fs->total_clusters ||
+            !fat32_read_fat_entry(fs, clus, &next)) {
+            printf("Error: corrupt cluster chain\n");
+            goto out;
+        }
+
+        allocated++;
+        last = clus;
+
+        if (fat32_is_eoc(next))
+            break;
+
+        if (next == 0) {
+            printf("Error: corrupt cluster chain\n");
+            goto out;
+        }
+
+        clus = next;
+    }
+
+    extra = needed > allocated ? needed - allocated : 0;
+    available = 0;
+
+    for (uint32_t c = 2;
+         c < fs->total_clusters + 2 && available < extra;
+         c++) {
+        if (!fat32_read_fat_entry(fs, c, &value)) {
+            printf("Error: failed to read FAT\n");
+            goto out;
+        }
+
+        if (value == 0)
+            available++;
+    }
+
+    if (available < extra) {
+        printf("Error: disk full\n");
+        goto out;
+    }
+
+    while (allocated < needed) {
+        uint32_t new_cluster = find_free_cluster(fs);
+
+        if (new_cluster == 0 ||
+            !write_fat_all(fs, new_cluster, EOC)) {
+            printf("Error: failed to allocate cluster\n");
+            goto out;
+        }
+
+        if (last == 0) {
+            first = new_cluster;
+        } else if (!write_fat_all(fs, last, new_cluster)) {
+            printf("Error: failed to link cluster\n");
+            goto out;
+        }
+
+        last = new_cluster;
+        allocated++;
+    }
+
+    clus = first;
+
+    for (skip = f->offset / fs->cluster_size; skip > 0; skip--) {
+        if (!fat32_read_fat_entry(fs, clus, &next) ||
+            !fat32_valid_cluster(fs, next)) {
+            printf("Error: corrupt cluster chain\n");
+            goto out;
+        }
+
+        clus = next;
+    }
+
+    in_off = f->offset % fs->cluster_size;
+    remaining = (uint32_t)len;
+
+    while (remaining > 0) {
+        uint32_t chunk = fs->cluster_size - in_off;
+
+        if (chunk > remaining)
+            chunk = remaining;
+
+        uint64_t pos = fat32_cluster_offset(fs, clus) + in_off;
+
+        if (fseek(fs->img, (long)pos, SEEK_SET) != 0 ||
+            fwrite(str, 1, chunk, fs->img) != chunk) {
+            printf("Error: failed to write file data\n");
+            goto out;
+        }
+
+        str += chunk;
+        remaining -= chunk;
+        in_off = 0;
+
+        if (remaining > 0) {
+            if (!fat32_read_fat_entry(fs, clus, &next) ||
+                !fat32_valid_cluster(fs, next)) {
+                printf("Error: corrupt cluster chain\n");
+                goto out;
+            }
+
+            clus = next;
+        }
+    }
+
+    DirEntry entry;
+    memcpy(&entry, e->raw, sizeof(entry));
+
+    entry.fst_clus_hi = (uint16_t)(first >> 16);
+    entry.fst_clus_lo = (uint16_t)(first & 0xFFFF);
+    entry.file_size = new_size;
+
+    if (fseek(fs->img, (long)e->entry_offset, SEEK_SET) != 0 ||
+        fwrite(&entry, 1, sizeof(entry), fs->img) != sizeof(entry)) {
+        printf("Error: failed to update directory entry\n");
+        goto out;
+    }
+
+    f->first_cluster = first;
+    f->size = new_size;
+    f->offset = end;
+
+    fflush(fs->img);
+
+out:
+    fat32_free_dirlist(&list);
+}
 typedef void (*cmd_handler)(fat32_fs *, const tokenlist *);
-
+/*
 static void cmd_todo(fat32_fs *fs, const tokenlist *tokens) {
 	(void)fs;
 	printf("Error: '%s' is not implemented yet\n", tokens->items[0]);
 }
-
+*/
 static const struct {
 	const char *name;
 	cmd_handler handler;
@@ -805,10 +1304,10 @@ static const struct {
 	{ "lsof",  cmd_lsof },
 	{ "lseek", cmd_lseek },
 	{ "read",  cmd_read },
-	{ "write", cmd_todo },
-	{ "mv",    cmd_todo },
-	{ "rm",    cmd_todo },
-	{ "rmdir", cmd_todo },
+	{ "write", cmd_write },
+	{ "mv",    cmd_mv },
+	{ "rm",    cmd_rm },
+	{ "rmdir", cmd_rmdir },
 };
 
 bool execute_command(fat32_fs *fs, const tokenlist *tokens) {
