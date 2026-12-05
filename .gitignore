@@ -53,3 +53,12 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Build output
+obj/
+bin/
+filesys
+
+# Test images
+*.img
+*.iso
