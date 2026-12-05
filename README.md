@@ -70,7 +70,7 @@ This builds the `bin/filesys` executable in the project root, with object files 
 
 ### Execution
 ```bash
-./filesys fat32_test.img
+./bin/filesys fat32_test.img
 ```
 This starts the shell on the given image. The prompt shows the image name and current directory. Type `exit` to quit.
 
