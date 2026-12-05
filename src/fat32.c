@@ -184,7 +184,8 @@ bool fat32_read_dir(fat32_fs *fs, uint32_t cluster, fat32_dirlist *out) {
 			printf("Error: corrupt directory (bad cluster chain)\n");
 			goto fail;
 		}
-		if (!fat32_read_bytes(fs, fat32_cluster_offset(fs, cluster), buf, fs->cluster_size)) {
+		if (!fat32_read_bytes(fs, fat32_cluster_offset(fs, cluster), buf,
+		                      fs->cluster_size)) {
 			printf("Error: failed to read directory data from image\n");
 			goto fail;
 		}
